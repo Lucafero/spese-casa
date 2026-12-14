@@ -211,6 +211,20 @@ input[type=range]{width:100%;accent-color:var(--acc);height:32px}
 #toast button{color:var(--acc);font-weight:800;white-space:nowrap}
 .shake{animation:shake .35s}
 @keyframes shake{25%{transform:translateX(-6px)}50%{transform:translateX(6px)}75%{transform:translateX(-3px)}}
+/* cestino, cronologia, avvisi */
+.warn{display:flex;align-items:center;gap:12px;margin:0 0 12px;padding:12px 14px;border-radius:16px;background:light-dark(#fff3cd,#3a2f10);border:1px solid light-dark(#f0d68a,#5c4a17);font-size:14.5px;font-weight:600}
+.warn span{flex:1}
+.small-btn{min-height:38px;padding:8px 12px;font-size:14px;background:var(--card);border:1px solid var(--line)}
+.small-btn.primary{border:0}
+.cest-btns{display:flex;align-items:center;gap:6px;flex:none}
+.tiny-icon{width:34px;height:34px;font-size:15px;color:var(--danger)}
+.cest .mid b,.cest .mid small{white-space:normal}
+.danger-link{color:var(--danger)}
+.storia{margin-top:16px;border-top:1px solid var(--line);padding-top:10px}
+.storia summary{cursor:pointer;font-weight:700;color:var(--mute);font-size:14.5px;padding:6px 0}
+.storia ul{list-style:none;margin:6px 0 0;padding:0;display:flex;flex-direction:column;gap:10px;font-size:14px}
+.storia li{padding:10px 12px;border-radius:12px;background:var(--card2)}
+.storia s{color:var(--mute)}
 @media (prefers-reduced-motion:reduce){*{transition:none!important;animation:none!important}}
 </style>
 </head>

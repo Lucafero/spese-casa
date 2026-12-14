@@ -1,7 +1,7 @@
 // Conti di Casa — spese di casa di Luca e Michela.
 // startApp(store): store = { me, code, settings, items, setMe, saveSettings, put, del, onChange, status, demo }
 
-export const VERSIONE = '1.0';
+export const VERSIONE = '1.1';
 
 export const CATEGORIE_BASE = [
   { id: 'spesa', nome: 'Spesa', e: '🛒' },
@@ -77,7 +77,8 @@ export const saldoL = (items) => {
 
 export function startApp(store) {
   let S = store.settings;
-  let items = store.items; // array
+  let tutti = store.items; // anche quelli nel cestino
+  let items = tutti.filter((i) => !i.cest);
   const ui = { tab: 'casa', mese: oggi().slice(0, 7), q: '', cat: '', chi: '' };
   const me = () => store.me;
   const nome = (p) => esc(S.nomi?.[p] || (p === 'L' ? 'Luca' : 'Michela'));
@@ -86,6 +87,9 @@ export function startApp(store) {
   const SEEN = `cc-visto-${store.code}`;
   const seenAt = +(ls.get(SEEN) || 0);
   ls.set(SEEN, String(Date.now()));
+  const BK = `cc-backup-${store.code}`, PRIMO = `cc-primo-${store.code}`;
+  if (!ls.get(PRIMO)) ls.set(PRIMO, String(Date.now()));
+  const giorniBackup = () => Math.floor((Date.now() - +(ls.get(BK) || ls.get(PRIMO))) / 86400000);
   const isNew = (it) => it.cr && it.cr.chi !== me() && it.cr.t > seenAt;
 
   const modoLabel = (it) => {
@@ -190,6 +194,7 @@ export function startApp(store) {
     const fisseMancanti = S.fisse.filter((f) => !spese().some((i) => i.fissa === f.id && (i.data || '').startsWith(m)));
     const ultime = ordinati(items).slice(0, 6);
     return `
+      ${!store.demo && items.length && giorniBackup() >= 30 ? `<div class="warn"><span>💾 ${ls.get(BK) ? `Ultimo backup ${giorniBackup()} giorni fa` : 'Non hai ancora fatto un backup'}: scaricane uno per sicurezza.</span><button class="btn small-btn" data-act="backup">Scarica ora</button></div>` : ''}
       ${novi ? `<button class="news" data-tab-go="spese">🔔 ${novi === 1 ? '1 novità' : novi + ' novità'} da ${nome(altro(me()))}</button>` : ''}
       ${cardSaldo()}
       <section class="card">
@@ -320,9 +325,10 @@ export function startApp(store) {
         <p class="muted small">Mandale questo link: aprendolo entra nella vostra casa già come ${nome(altro(me()))}. Poi dal menu del browser sceglie "Aggiungi a schermata Home" / "Installa app".</p>
         <div class="row-btns"><a class="btn wa" target="_blank" rel="noopener" href="https://wa.me/?text=${encodeURIComponent(`Ecco l'app per i conti di casa 🏡 ${link}`)}">Manda su WhatsApp</a><button class="btn ghost" data-act="copia" data-link="${esc(link)}">Copia link</button></div>
       </section>` : ''}
+      ${vCestino()}
       <section class="card">
         <h3>Backup</h3>
-        <p class="muted small">I dati sono già al sicuro su Firebase e su entrambi i telefoni. Il backup è una copia in più.</p>
+        <p class="muted small">I dati sono già al sicuro su Firebase e su entrambi i telefoni. Il backup è una copia in più.${store.demo ? '' : ` <b>${ls.get(BK) ? `Ultimo backup da questo telefono: ${new Date(+ls.get(BK)).toLocaleDateString('it-IT')}.` : 'Da questo telefono non hai ancora fatto un backup.'}</b>`}</p>
         <div class="row-btns"><button class="btn ghost" data-act="backup">Scarica backup</button><button class="btn ghost" data-act="csv">Esporta per Excel</button><button class="btn ghost" data-act="ripristina">Ripristina</button></div>
         <input type="file" id="fileRip" accept="application/json,.json" hidden>
       </section>
@@ -331,6 +337,38 @@ export function startApp(store) {
         <div class="seg" role="radiogroup">${[['auto', 'Automatico'], ['light', 'Chiaro'], ['dark', 'Scuro']].map(([v, t]) => `<button role="radio" aria-checked="${(ls.get('cc-tema') || 'auto') === v}" data-tema="${v}">${t}</button>`).join('')}</div>
       </section>
       <p class="hint">Conti di Casa ${VERSIONE}${store.demo ? ' · anteprima: i dati restano su questo telefono' : ''}</p>`;
+  }
+
+  function vCestino() {
+    const c = tutti.filter((i) => i.cest).sort((a, b) => b.cest.t - a.cest.t);
+    return `<section class="card">
+      <div class="card-h"><h3>🗑️ Cestino</h3>${c.length ? '<button class="link danger-link" data-act="svuota">Svuota</button>' : ''}</div>
+      <p class="muted small">Le spese cancellate finiscono qui, con chi le ha cancellate e quando. Da qui si rimettono con un tocco.</p>
+      ${c.length ? `<div class="list">${c.map((i) => `<div class="row cest">
+        <span class="ico">${i.tipo === 'rimborso' ? '🤝' : cat(i.cat).e}</span>
+        <span class="mid"><b>${i.tipo === 'rimborso' ? `Pareggio ${nome(i.da)} → ${nome(i.a)}` : esc(i.desc || cat(i.cat).nome)} · ${fmt(i.cents)}</b><small>cancellata da <span class="who-${i.cest.chi}">${nome(i.cest.chi)}</span> il ${quando(i.cest.t)}</small></span>
+        <span class="cest-btns"><button class="btn small-btn primary" data-ripr="${i.id}">Rimetti</button><button class="icon tiny-icon" data-per-sempre="${i.id}" aria-label="Elimina per sempre">✕</button></span></div>`).join('')}</div>` : '<p class="muted small center">Il cestino è vuoto.</p>'}
+    </section>`;
+  }
+  const quando = (t) => new Date(t).toLocaleString('it-IT', { day: 'numeric', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit' });
+
+  // Descrive cosa è cambiato tra prima e dopo, per la cronologia
+  function differenze(a, b) {
+    const out = [];
+    const v = {
+      cents: ['importo', (x) => fmt(x)], desc: ['descrizione', (x) => (x ? `"${x}"` : '—')], cat: ['categoria', (x) => cat(x).nome],
+      pagato: ['pagata da', (x) => S.nomi[x]], data: ['data', (x) => (x ? dataBreve(x) : '—')], note: ['nota', (x) => (x ? `"${x}"` : '—')],
+      da: ['chi dà', (x) => S.nomi[x]],
+    };
+    for (const [k, [lab, f]] of Object.entries(v)) if (k in b && (a[k] ?? '') !== (b[k] ?? '')) out.push({ lab, da: f(a[k]), a: f(b[k]) });
+    if (b.tipo !== 'rimborso' && (a.modo !== b.modo || a.pctL !== b.pctL)) out.push({ lab: 'divisione', da: modoLabel(a), a: modoLabel(b) });
+    return out;
+  }
+  function vStoria(it) {
+    const st = [...(it.storia || [])].reverse();
+    const righe = st.map((h) => `<li><b class="who-${h.chi}">${nome(h.chi)}</b> <span class="muted">${quando(h.t)}</span><br>${h.tipo === 'ripristino' ? 'l\'ha tolta dal cestino' : (h.camb || []).map((c) => `${esc(c.lab)}: <s>${esc(c.da)}</s> → <b>${esc(c.a)}</b>`).join('<br>')}</li>`);
+    if (it.cr) righe.push(`<li><b class="who-${it.cr.chi}">${nome(it.cr.chi)}</b> <span class="muted">${quando(it.cr.t)}</span><br>l'ha aggiunta</li>`);
+    return `<details class="storia"><summary>Cronologia (${righe.length})</summary><ul>${righe.join('')}</ul></details>`;
   }
 
   function anteprimaDiv(p) {
@@ -360,7 +398,10 @@ export function startApp(store) {
     else if (d.act === 'nuovaCat') apriCategoria();
     else if (d.act === 'nuovaFissa') apriSpesa(null, null, true);
     else if (d.act === 'copia') { try { await navigator.clipboard.writeText(d.link); toast('Link copiato'); } catch { toast(d.link); } }
-    else if (d.act === 'backup') scarica(`conti-di-casa-${oggi()}.json`, JSON.stringify({ app: 'conti-di-casa', data: new Date().toISOString(), settings: S, items }, null, 1), 'application/json');
+    else if (d.act === 'backup') { scarica(`conti-di-casa-${oggi()}.json`, JSON.stringify({ app: 'conti-di-casa', data: new Date().toISOString(), settings: S, items: tutti }, null, 1), 'application/json'); ls.set(BK, String(Date.now())); toast('Backup scaricato'); render(); }
+    else if (d.ripr) { const it = tutti.find((i) => i.id === d.ripr); if (it) { const { cest, ...r } = it; r.storia = [...(it.storia || []), { chi: me(), t: Date.now(), tipo: 'ripristino' }]; store.put(r); toast('Rimessa a posto ✔'); } }
+    else if (d.perSempre) { const it = tutti.find((i) => i.id === d.perSempre); if (it) chiedi('Eliminare per sempre? Non si potrà più recuperare.', 'Elimina per sempre', () => store.del(it.id)); }
+    else if (d.act === 'svuota') chiedi(`Svuotare il cestino? ${tutti.filter((i) => i.cest).length} movimenti spariranno per sempre.`, 'Svuota', () => tutti.filter((i) => i.cest).forEach((i) => store.del(i.id)));
     else if (d.act === 'csv') esportaCSV();
     else if (d.act === 'ripristina') $('#fileRip').click();
   });
@@ -427,7 +468,7 @@ export function startApp(store) {
       <div class="prev" id="fPrev"></div>
       ${asFissa ? '' : `<div class="grid2 mt"><label class="fld"><span>Data</span><input type="date" id="fData" value="${f.data}"></label><label class="fld"><span>Nota</span><input id="fNote" value="${esc(f.note)}" placeholder="facoltativa"></label></div>`}
       <div class="row-btns end mt">${it || (asFissa && fissa) ? '<button class="btn danger-ghost" id="fDel">Elimina</button>' : ''}<button class="btn primary grow" id="fOk">${it ? 'Salva modifiche' : asFissa ? 'Salva spesa fissa' : 'Aggiungi spesa'}</button></div>
-      ${it?.cr ? `<p class="muted tiny center">Aggiunta da ${nome(it.cr.chi)} il ${new Date(it.cr.t).toLocaleString('it-IT', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' })}${it.md ? ` · modificata da ${nome(it.md.chi)}` : ''}</p>` : ''}
+      ${it ? vStoria(it) : ''}
     `, (sh, close) => {
       const imp = $('#fImp', sh);
       const prev = () => {
@@ -463,16 +504,17 @@ export function startApp(store) {
         };
         if (fissa) rec.fissa = fissa.id; else if (it?.fissa) rec.fissa = it.fissa;
         if (it) {
-          const cambiato = ['desc', 'cents', 'cat', 'pagato', 'modo', 'pctL', 'data', 'note'].some((k) => it[k] !== rec[k]);
-          if (!cambiato) { close(); return; }
+          const camb = differenze(it, rec);
+          if (!camb.length) { close(); return; }
           rec.md = { chi: me(), t: Date.now() };
+          rec.storia = [...(it.storia || []), { chi: me(), t: Date.now(), camb }];
         }
         store.put(rec); close();
         toast(it ? 'Spesa aggiornata' : `Aggiunta: ${fmt(c)}`, store.demo ? null : { t: 'Avvisa su WhatsApp', fn: () => avvisa(rec) });
       });
       $('#fDel', sh)?.addEventListener('click', () => {
         if (asFissa) { chiedi(`Eliminare la spesa fissa "${esc(fissa.desc)}"?`, 'Elimina', () => { S.fisse = S.fisse.filter((x) => x.id !== fissa.id); salvaS(); close(); render(); }); return; }
-        chiedi('Eliminare questa spesa?', 'Elimina', () => { store.del(it.id); close(); toast('Spesa eliminata', { t: 'Annulla', fn: () => store.put(it) }); });
+        chiedi('Spostare questa spesa nel cestino?', 'Sposta nel cestino', () => { store.put({ ...it, cest: { chi: me(), t: Date.now() } }); close(); toast('Spesa nel cestino', { t: 'Annulla', fn: () => store.put(it) }); });
       });
     });
   }
@@ -487,16 +529,17 @@ export function startApp(store) {
       <label class="amount"><input id="rImp" inputmode="decimal" value="${centsToInput(f.cents)}" placeholder="0,00"><span>€</span></label>
       <div class="grid2"><label class="fld"><span>Data</span><input type="date" id="rData" value="${f.data}"></label><label class="fld"><span>Nota</span><input id="rNote" value="${esc(f.note)}" placeholder="es. bonifico"></label></div>
       <div class="row-btns end mt">${it ? '<button class="btn danger-ghost" id="rDel">Elimina</button>' : ''}<button class="btn primary grow" id="rOk">${it ? 'Salva' : 'Segna pareggio'}</button></div>
+      ${it ? vStoria(it) : ''}
     `, (sh, close) => {
       $('#rDa', sh).addEventListener('click', (e) => { const b = e.target.closest('[data-v]'); if (!b) return; f.da = b.dataset.v; $$('#rDa button', sh).forEach((x) => x.setAttribute('aria-checked', x === b)); });
       $('#rOk', sh).addEventListener('click', () => {
         const c = parseEuro($('#rImp', sh).value);
         if (!c) { scuoti($('#rImp', sh)); return; }
         const rec = { id: it?.id || newId(), tipo: 'rimborso', da: f.da, a: altro(f.da), cents: c, data: $('#rData', sh).value || oggi(), note: $('#rNote', sh).value.trim(), cr: it?.cr || { chi: me(), t: Date.now() } };
-        if (it) rec.md = { chi: me(), t: Date.now() };
-        store.put(rec); close(); toast('Pareggio segnato 🤝');
+        if (it) { const camb = differenze(it, rec); if (!camb.length) { close(); return; } rec.md = { chi: me(), t: Date.now() }; rec.storia = [...(it.storia || []), { chi: me(), t: Date.now(), camb }]; }
+        store.put(rec); close(); toast(it ? 'Pareggio aggiornato' : 'Pareggio segnato 🤝');
       });
-      $('#rDel', sh)?.addEventListener('click', () => chiedi('Eliminare questo pareggio?', 'Elimina', () => { store.del(it.id); close(); toast('Pareggio eliminato', { t: 'Annulla', fn: () => store.put(it) }); }));
+      $('#rDel', sh)?.addEventListener('click', () => chiedi('Spostare questo pareggio nel cestino?', 'Sposta nel cestino', () => { store.put({ ...it, cest: { chi: me(), t: Date.now() } }); close(); toast('Pareggio nel cestino', { t: 'Annulla', fn: () => store.put(it) }); }));
     });
   }
 
@@ -569,7 +612,7 @@ export function startApp(store) {
   // ---------- aggiornamenti dall'altro telefono ----------
   store.onChange(({ settings, items: nuovi }) => {
     if (settings) S = settings;
-    if (nuovi) items = nuovi;
+    if (nuovi) { tutti = nuovi; items = tutti.filter((i) => !i.cest); }
     // non ridisegnare sotto le dita mentre si scrive nelle impostazioni o nella ricerca
     const a = document.activeElement;
     if (a && view.contains(a) && (a.tagName === 'INPUT')) { if (ui.tab === 'spese') $('#elenco').innerHTML = elenco(); return; }

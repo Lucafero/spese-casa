@@ -1,5 +1,5 @@
 // Tiene l'app salvata sul telefono, così si apre anche senza rete.
-const VERSION = '202612141855';
+const VERSION = '202612141917';
 const CACHE = `spese-casa-${VERSION}`;
 const FILES = ['./', 'index.html', `app.js?v=${VERSION}`, 'manifest.webmanifest', 'icon-192.png', 'icon-512.png'];
 self.addEventListener('install', (e) => {
