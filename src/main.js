@@ -151,3 +151,17 @@ else if (/github\.io$/.test(location.hostname)) say('Per entrare apri il link ch
 else startDemo();
 
 if ('serviceWorker' in navigator && /github\.io$/.test(location.hostname)) navigator.serviceWorker.register('sw.js').catch(() => {});
+
+// Aggiornamento automatico: quando l'app torna in primo piano controlla se online c'è una versione nuova
+// e, se non si sta scrivendo niente, si ricarica da sola.
+const mia = document.querySelector('meta[name=app-version]')?.content;
+async function controllaAggiornamento() {
+  if (!navigator.onLine || !mia || mia.startsWith('__')) return;
+  try {
+    const r = await fetch(`index.html?c=${Date.now()}`, { cache: 'no-store' });
+    const m = (await r.text()).match(/name="app-version" content="([^"]+)"/);
+    if (m && m[1] !== mia && !document.querySelector('.sheet-wrap')) location.reload();
+  } catch {}
+}
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') controllaAggiornamento(); });
+setInterval(() => { if (document.visibilityState === 'visible') controllaAggiornamento(); }, 15 * 60 * 1000);

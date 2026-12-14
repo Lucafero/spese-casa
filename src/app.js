@@ -1,7 +1,23 @@
 // Conti di Casa — spese di casa di Luca e Michela.
 // startApp(store): store = { me, code, settings, items, setMe, saveSettings, put, del, onChange, status, demo }
 
-export const VERSIONE = '1.1';
+export const VERSIONE = '1.2';
+
+// Novità mostrate una volta, al primo avvio dopo l'aggiornamento (la più recente in cima).
+export const NOVITA = [
+  { v: '1.2', data: '14 dicembre 2026', cose: [
+    'Dopo ogni aggiornamento compare questa finestra con le novità.',
+    'Se l\'app era rimasta aperta, quando ci torni si aggiorna da sola alla versione nuova.',
+    'Le novità si possono rileggere da Impostazioni → Novità.',
+  ] },
+  { v: '1.1', data: '14 dicembre 2026', cose: [
+    '🗑️ Cestino: le spese cancellate finiscono in Impostazioni → Cestino, con chi le ha cancellate e quando, e si rimettono con un tocco.',
+    '📝 Cronologia: aprendo una spesa vedi chi l\'ha aggiunta e ogni modifica, con il valore di prima e quello di dopo.',
+    '💾 Promemoria: se non scarichi un backup da 30 giorni compare un avviso nella pagina Casa.',
+  ] },
+  { v: '1.0', data: '14 dicembre 2026', cose: ['Prima versione di Conti di Casa.'] },
+];
+const verNum = (v) => v.split('.').map(Number).reduce((a, x) => a * 1000 + x, 0);
 
 export const CATEGORIE_BASE = [
   { id: 'spesa', nome: 'Spesa', e: '🛒' },
@@ -86,6 +102,7 @@ export function startApp(store) {
   const ls = { get: (k) => { try { return localStorage.getItem(k); } catch { return null; } }, set: (k, v) => { try { localStorage.setItem(k, v); } catch {} } };
   const SEEN = `cc-visto-${store.code}`;
   const seenAt = +(ls.get(SEEN) || 0);
+  const giaUsata = !!ls.get(SEEN);
   ls.set(SEEN, String(Date.now()));
   const BK = `cc-backup-${store.code}`, PRIMO = `cc-primo-${store.code}`;
   if (!ls.get(PRIMO)) ls.set(PRIMO, String(Date.now()));
@@ -336,6 +353,7 @@ export function startApp(store) {
         <h3>Aspetto</h3>
         <div class="seg" role="radiogroup">${[['auto', 'Automatico'], ['light', 'Chiaro'], ['dark', 'Scuro']].map(([v, t]) => `<button role="radio" aria-checked="${(ls.get('cc-tema') || 'auto') === v}" data-tema="${v}">${t}</button>`).join('')}</div>
       </section>
+      <section class="card"><button class="btn ghost grow full" data-act="novita">✨ Novità delle versioni</button></section>
       <p class="hint">Conti di Casa ${VERSIONE}${store.demo ? ' · anteprima: i dati restano su questo telefono' : ''}</p>`;
   }
 
@@ -395,6 +413,7 @@ export function startApp(store) {
     else if (d.catedit) apriCategoria(S.categorie.find((c) => c.id === d.catedit));
     else if (d.fissaedit) apriSpesa(null, S.fisse.find((f) => f.id === d.fissaedit), true);
     else if (d.act === 'pareggia') apriRimborso();
+    else if (d.act === 'novita') apriNovita(NOVITA);
     else if (d.act === 'nuovaCat') apriCategoria();
     else if (d.act === 'nuovaFissa') apriSpesa(null, null, true);
     else if (d.act === 'copia') { try { await navigator.clipboard.writeText(d.link); toast('Link copiato'); } catch { toast(d.link); } }
@@ -566,6 +585,24 @@ export function startApp(store) {
     });
   }
 
+  function apriNovita(lista, nuove = false) {
+    foglio(`
+      <div class="sh-head"><h2 class="sh-t">${nuove ? '✨ Novità dell\'aggiornamento' : '✨ Novità delle versioni'}</h2><button class="icon" data-close aria-label="Chiudi">✕</button></div>
+      ${lista.map((n) => `<div class="nov"><p class="nov-v">Versione ${n.v} <span class="muted">· ${n.data}</span></p><ul>${n.cose.map((c) => `<li>${esc(c)}</li>`).join('')}</ul></div>`).join('')}
+      <div class="row-btns end mt"><button class="btn primary grow" data-close>${nuove ? 'Ho capito' : 'Chiudi'}</button></div>`);
+  }
+  function controllaNovita() {
+    const K = 'cc-novita';
+    const vista = ls.get(K);
+    ls.set(K, VERSIONE);
+    if (store.demo) return;
+    // chi la apriva già da prima (versione 1.0, senza questo segno) conta come "visto 1.0"
+    const base = vista || (giaUsata ? '1.0' : null);
+    if (!base) return; // primo avvio in assoluto: niente novità
+    const nuove = NOVITA.filter((n) => verNum(n.v) > verNum(base));
+    if (nuove.length) setTimeout(() => apriNovita(nuove, true), 400);
+  }
+
   // ---------- varie ----------
   function scuoti(el) { el.classList.remove('shake'); void el.offsetWidth; el.classList.add('shake'); }
   let tt;
@@ -620,4 +657,5 @@ export function startApp(store) {
   });
 
   render();
+  controllaNovita();
 }
