@@ -1,10 +1,22 @@
 // Conti di Casa — spese di casa di Luca e Michela.
-// startApp(store): store = { me, code, settings, items, setMe, saveSettings, put, del, onChange, status, demo }
+// startApp(store): store = { me, code, settings, items, snapshots, status,
+//   setMe, saveSettings, put, del, createSnapshot, applyImport, onChange, demo }
+import {
+  trovaPossibiliDoppie, preparaRipetizione, mesiCollassati,
+  pianoImportazione, applicazionePiano, snapshotDaStato,
+} from './features.js';
 
-export const VERSIONE = '1.2';
+export const VERSIONE = '1.3';
 
 // Novità mostrate una volta, al primo avvio dopo l'aggiornamento (la più recente in cima).
 export const NOVITA = [
+  { v: '1.3', data: '29 dicembre 2026', cose: [
+    '⚠️ Se una spesa sembra già segnata, l\'app te la mostra prima di salvarla: puoi tornare indietro o salvarla comunque.',
+    '🔁 Da una spesa puoi toccare Ripeti spesa: si apre una copia con la data di oggi, da controllare prima di salvare.',
+    '🗂️ Nella lista Spese il mese recente è aperto e quelli vecchi sono chiusi, con totale visibile; si aprono con un tocco.',
+    '💾 Prima di ripristinare un backup vedi nuovi, aggiornati, invariati e conflitti; l\'app crea prima una copia automatica di sicurezza.',
+    '🔄 Quando c\'è una versione nuova compare il pulsante per aggiornare, senza ricaricare mentre stai scrivendo.',
+  ] },
   { v: '1.2', data: '14 dicembre 2026', cose: [
     'Dopo ogni aggiornamento compare questa finestra con le novità.',
     'Se l\'app era rimasta aperta, quando ci torni si aggiorna da sola alla versione nuova.',
@@ -95,7 +107,9 @@ export function startApp(store) {
   let S = store.settings;
   let tutti = store.items; // anche quelli nel cestino
   let items = tutti.filter((i) => !i.cest);
-  const ui = { tab: 'casa', mese: oggi().slice(0, 7), q: '', cat: '', chi: '' };
+  let snapshots = store.snapshots || [];
+  let status = store.status || { stato: store.demo ? 'demo' : 'offline', ultimoSync: null, errore: '' };
+  const ui = { tab: 'casa', mese: oggi().slice(0, 7), q: '', cat: '', chi: '', mesiScelte: {} };
   const me = () => store.me;
   const nome = (p) => esc(S.nomi?.[p] || (p === 'L' ? 'Luca' : 'Michela'));
   const cat = (id) => S.categorie.find((c) => c.id === id) || { id, nome: 'Altro', e: '📦' };
@@ -104,7 +118,8 @@ export function startApp(store) {
   const seenAt = +(ls.get(SEEN) || 0);
   const giaUsata = !!ls.get(SEEN);
   ls.set(SEEN, String(Date.now()));
-  const BK = `cc-backup-${store.code}`, PRIMO = `cc-primo-${store.code}`;
+  const BK = `cc-backup-${store.code}`, PRIMO = `cc-primo-${store.code}`, MESI_K = `cc-mesi-${store.code}`;
+  try { ui.mesiScelte = JSON.parse(ls.get(MESI_K) || '{}') || {}; } catch { ui.mesiScelte = {}; }
   if (!ls.get(PRIMO)) ls.set(PRIMO, String(Date.now()));
   const giorniBackup = () => Math.floor((Date.now() - +(ls.get(BK) || ls.get(PRIMO))) / 86400000);
   const isNew = (it) => it.cr && it.cr.chi !== me() && it.cr.t > seenAt;
@@ -125,7 +140,9 @@ export function startApp(store) {
       <div class="brand"><span class="logo" aria-hidden="true">🏡</span><div><h1>Conti di Casa</h1><p class="sub" id="ciao"></p></div></div>
       <button class="sync" id="sync" aria-label="Stato sincronizzazione"><i></i><span></span></button>
     </header>
+    <p class="stato-linea" id="statoLinea" role="status" aria-live="polite"></p>
     <main id="view"></main>
+    <input type="file" id="fileRip" accept="application/json,.json" hidden>
     <button class="fab" id="fab" aria-label="Aggiungi una spesa"><svg viewBox="0 0 24 24" width="28" height="28"><path d="M12 5v14M5 12h14" stroke="currentColor" stroke-width="2.6" stroke-linecap="round"/></svg></button>
     <nav class="tabs" id="tabs">
       ${[['casa', 'Casa', '<path d="M4 11.5 12 5l8 6.5V20a1 1 0 0 1-1 1h-4.5v-6h-5v6H5a1 1 0 0 1-1-1z"/>'],
@@ -139,13 +156,40 @@ export function startApp(store) {
 
   $('#tabs').addEventListener('click', (e) => { const b = e.target.closest('[data-tab]'); if (b) { ui.tab = b.dataset.tab; render(); window.scrollTo(0, 0); } });
   $('#fab').addEventListener('click', () => apriSpesa());
-  $('#sync').addEventListener('click', () => {
-    const st = document.documentElement.dataset.sync;
-    toast(store.demo ? 'Questa è l\'anteprima: i dati restano solo su questo telefono.' : st === 'ok' ? 'Tutto sincronizzato con l\'altro telefono.' : st === 'attesa' ? 'Ci sono modifiche in attesa: partono appena torna il segnale.' : 'Sei offline: puoi usare l\'app, si sincronizza da sola quando torna il segnale.');
+  $('#sync').addEventListener('click', () => toast(testoStato(true)));
+  $('#fileRip').addEventListener('change', (e) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (file) ripristina(file);
   });
+
+  function ultimoSnapshot() {
+    return [...snapshots].sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0))[0] || null;
+  }
+  function testoStato(dettaglio = false) {
+    if (store.demo) return dettaglio ? 'Anteprima: i dati restano solo su questo telefono.' : 'Anteprima · dati solo su questo telefono';
+    let base;
+    if (status.stato === 'ok') base = status.ultimoSync
+      ? `Sincronizzato · ultimo controllo ${new Date(status.ultimoSync).toLocaleTimeString('it-IT', { hour: '2-digit', minute: '2-digit' })}`
+      : 'Sincronizzato';
+    else if (status.stato === 'attesa') base = 'Salvato sul telefono · modifiche da inviare';
+    else if (status.stato === 'errore') base = `Errore di sincronizzazione${status.errore ? ': ' + status.errore : ''} · dati sul telefono`;
+    else base = 'Offline · dati salvati sul telefono';
+    const snap = ultimoSnapshot();
+    const backup = ls.get(BK) ? +ls.get(BK) : null;
+    const extra = snap ? `ultima copia automatica ${quando(snap.createdAt)}`
+      : backup ? `ultimo backup scaricato ${new Date(backup).toLocaleDateString('it-IT')}` : '';
+    return extra ? `${base} · ${extra}` : base;
+  }
+  function aggiornaStato() {
+    const el = $('#statoLinea');
+    if (el) el.textContent = testoStato();
+    document.documentElement.dataset.sync = store.demo ? 'demo' : status.stato === 'ok' ? 'ok' : status.stato === 'attesa' ? 'attesa' : 'offline';
+  }
 
   // ---------- render ----------
   function render() {
+    aggiornaStato();
     $('#ciao').innerHTML = `Ciao ${nome(me())} 👋`;
     $$('#tabs [data-tab]').forEach((b) => b.setAttribute('aria-current', b.dataset.tab === ui.tab ? 'page' : 'false'));
     $('#fab').hidden = ui.tab === 'impostazioni';
@@ -256,10 +300,15 @@ export function startApp(store) {
     if (!arr.length) return `<div class="empty"><p>🔍</p><p>${items.length ? 'Nessuna spesa trovata.' : 'Nessuna spesa ancora.'}</p></div>`;
     const gruppi = {};
     for (const i of arr) (gruppi[(i.data || '').slice(0, 7)] ||= []).push(i);
-    return Object.entries(gruppi).map(([m, g]) => {
-      const tot = g.filter((i) => i.tipo !== 'rimborso').reduce((a, i) => a + i.cents, 0);
-      return `<section class="mgroup"><div class="mhead"><h3>${meseCap(m)}</h3><span>${fmt(tot)}</span></div><div class="list card">${g.map(rigaSpesa).join('')}</div></section>`;
-    }).join('');
+    const ricercaAttiva = !!(q || ui.cat || ui.chi);
+    return mesiCollassati(gruppi, { meseCorrente: oggi().slice(0, 7), ricercaAttiva, scelte: ui.mesiScelte })
+      .map(({ mese: m, items: g, totale: tot, aperto }) => `<section class="mgroup">
+        <button class="mhead" ${ricercaAttiva ? 'aria-disabled="true"' : `data-mese-toggle="${m}"`} aria-expanded="${aperto}">
+          <span class="mhead-t"><b>${meseCap(m)}</b><small>${g.length} ${g.length === 1 ? 'movimento' : 'movimenti'}</small></span>
+          <span class="mhead-v"><b>${fmt(tot)}</b><span aria-hidden="true">${aperto ? '⌃' : '⌄'}</span></span>
+        </button>
+        ${aperto ? `<div class="list card">${g.map(rigaSpesa).join('')}</div>` : ''}
+      </section>`).join('');
   }
 
   function vRiepilogo() {
@@ -346,8 +395,15 @@ export function startApp(store) {
       <section class="card">
         <h3>Backup</h3>
         <p class="muted small">I dati sono già al sicuro su Firebase e su entrambi i telefoni. Il backup è una copia in più.${store.demo ? '' : ` <b>${ls.get(BK) ? `Ultimo backup da questo telefono: ${new Date(+ls.get(BK)).toLocaleDateString('it-IT')}.` : 'Da questo telefono non hai ancora fatto un backup.'}</b>`}</p>
-        <div class="row-btns"><button class="btn ghost" data-act="backup">Scarica backup</button><button class="btn ghost" data-act="csv">Esporta per Excel</button><button class="btn ghost" data-act="ripristina">Ripristina</button></div>
-        <input type="file" id="fileRip" accept="application/json,.json" hidden>
+        <p class="muted small">${esc(testoStato())}</p>
+        <div class="row-btns"><button class="btn ghost" data-act="backup">Scarica backup</button><button class="btn ghost" data-act="csv">Esporta per Excel</button><button class="btn ghost" data-act="ripristina">Ripristina backup</button></div>
+        <h4>Copie automatiche di sicurezza</h4>
+        <p class="muted small">Prima di ogni ripristino l'app ne crea una. Ne conserva al massimo cinque.</p>
+        ${snapshots.length ? `<div class="list">${[...snapshots].sort((a, b) => b.createdAt - a.createdAt).map((sn) => `<div class="row snap-row">
+          <span class="ico">💾</span>
+          <span class="mid"><b>${quando(sn.createdAt)}</b><small>${esc(sn.reason || 'Copia automatica')} · ${sn.itemCount ?? sn.items?.length ?? 0} movimenti · creata da ${nome(sn.createdBy || 'L')}</small></span>
+          <button class="btn small-btn primary" data-snapshot="${esc(sn.id)}">Ripristina</button>
+        </div>`).join('')}</div>` : '<p class="muted small center">Nessuna copia automatica ancora.</p>'}
       </section>
       <section class="card">
         <h3>Aspetto</h3>
@@ -399,7 +455,16 @@ export function startApp(store) {
     const t = e.target.closest('button, a, [data-vai]');
     if (!t) return;
     const d = t.dataset;
-    if (d.open) { const it = items.find((i) => i.id === d.open); if (it) it.tipo === 'rimborso' ? apriRimborso(it) : apriSpesa(it); }
+    if (d.meseToggle) {
+      const gruppiMesi = [...new Set(items.map((i) => (i.data || '').slice(0, 7)))].sort().reverse();
+      const recente = gruppiMesi.includes(oggi().slice(0, 7)) ? oggi().slice(0, 7) : gruppiMesi[0];
+      const apertoOra = d.meseToggle in ui.mesiScelte ? !!ui.mesiScelte[d.meseToggle] : d.meseToggle === recente;
+      ui.mesiScelte[d.meseToggle] = !apertoOra;
+      ls.set(MESI_K, JSON.stringify(ui.mesiScelte));
+      render();
+    }
+    else if (d.snapshot) { const sn = snapshots.find((x) => x.id === d.snapshot); if (sn) anteprimaRipristino({ settings: sn.settings, items: sn.items, data: sn.createdAt, esatto: true, titolo: 'Ripristina copia automatica' }); }
+    else if (d.open) { const it = items.find((i) => i.id === d.open); if (it) it.tipo === 'rimborso' ? apriRimborso(it) : apriSpesa(it); }
     else if (d.tabGo) { ui.tab = d.tabGo; render(); window.scrollTo(0, 0); }
     else if (d.fissa) { const f = S.fisse.find((x) => x.id === d.fissa); if (f) apriSpesa(null, f); }
     else if (d.fc !== undefined) { ui.cat = ui.cat === d.fc ? '' : d.fc; if (!d.fc) ui.chi = ''; render(); }
@@ -434,7 +499,7 @@ export function startApp(store) {
     const t = e.target;
     if (t.id === 'pctL' || t.id === 'stL' || t.id === 'stM') salvaS();
     else if (t.id === 'nL' || t.id === 'nM') { const v = t.value.trim(); if (v) { S.nomi[t.id.slice(1)] = v; salvaS(); render(); } }
-    else if (t.id === 'fileRip' && t.files[0]) ripristina(t.files[0]);
+    else if (t.id === 'fileRip') { /* gestito dal selettore persistente fuori dalla vista */ }
   });
 
   function salvaS() { store.saveSettings(S); }
@@ -461,16 +526,17 @@ export function startApp(store) {
   }
 
   // Spesa (o spesa fissa se asFissa)
-  function apriSpesa(it = null, fissa = null, asFissa = false) {
-    const base = it || fissa || {};
+  function apriSpesa(it = null, fissa = null, asFissa = false, ripeti = null) {
+    const copia = ripeti ? preparaRipetizione(ripeti, oggi()) : null;
+    const base = it || copia || fissa || {};
     const f = {
       cents: base.cents || 0, desc: base.desc || '', cat: base.cat || S.categorie[0]?.id || 'altro',
       pagato: base.pagato || me(), modo: base.modo || (S.predef === 'meta' ? 'meta' : 'prop'),
       pers: base.modo === 'pers' ? (base.pctL ?? base.pers ?? 50) : Math.round(pctProp(S)),
-      data: it?.data || oggi(), note: it?.note || '',
+      data: it?.data || copia?.data || oggi(), note: it?.note || '',
     };
     if (asFissa && fissa) f.pers = fissa.pers ?? 50;
-    const titolo = asFissa ? (fissa ? 'Spesa fissa' : 'Nuova spesa fissa') : it ? 'Modifica spesa' : fissa ? esc(fissa.desc) : 'Nuova spesa';
+    const titolo = asFissa ? (fissa ? 'Spesa fissa' : 'Nuova spesa fissa') : it ? 'Modifica spesa' : ripeti ? 'Ripeti spesa' : fissa ? esc(fissa.desc) : 'Nuova spesa';
     const modi = [['prop', `Stipendi`, () => `${pctTxt(pctProp(S))}/${pctTxt(100 - pctProp(S))}`], ['meta', 'Metà', () => '50/50'], ['pers', 'A scelta', () => `${f.pers}/${100 - f.pers}`], ['tuttoL', `Solo ${nome('L')}`, () => '100/0'], ['tuttoM', `Solo ${nome('M')}`, () => '0/100']];
     foglio(`
       <div class="sh-head"><h2 class="sh-t">${titolo}</h2><button class="icon" data-close aria-label="Chiudi">✕</button></div>
@@ -486,7 +552,8 @@ export function startApp(store) {
       <div id="fPersBox" ${f.modo === 'pers' ? '' : 'hidden'}><input type="range" min="0" max="100" step="5" id="fPers" value="${f.pers}"><div class="bar2-lab"><span class="tL">${nome('L')} <b id="fPL">${f.pers}%</b></span><span class="tM">${nome('M')} <b id="fPM">${100 - f.pers}%</b></span></div></div>
       <div class="prev" id="fPrev"></div>
       ${asFissa ? '' : `<div class="grid2 mt"><label class="fld"><span>Data</span><input type="date" id="fData" value="${f.data}"></label><label class="fld"><span>Nota</span><input id="fNote" value="${esc(f.note)}" placeholder="facoltativa"></label></div>`}
-      <div class="row-btns end mt">${it || (asFissa && fissa) ? '<button class="btn danger-ghost" id="fDel">Elimina</button>' : ''}<button class="btn primary grow" id="fOk">${it ? 'Salva modifiche' : asFissa ? 'Salva spesa fissa' : 'Aggiungi spesa'}</button></div>
+      ${ripeti ? '<p class="muted small center">Copia non ancora salvata: controlla data e importo, poi tocca Aggiungi spesa.</p>' : ''}
+      <div class="row-btns end mt">${it ? '<button class="btn ghost" id="fRipeti">🔁 Ripeti spesa</button>' : ''}${it || (asFissa && fissa) ? '<button class="btn danger-ghost" id="fDel">Elimina</button>' : ''}<button class="btn primary grow" id="fOk">${it ? 'Salva modifiche' : asFissa ? 'Salva spesa fissa' : 'Aggiungi spesa'}</button></div>
       ${it ? vStoria(it) : ''}
     `, (sh, close) => {
       const imp = $('#fImp', sh);
@@ -504,11 +571,19 @@ export function startApp(store) {
       $('#fChi', sh).addEventListener('click', (e) => { const b = e.target.closest('[data-v]'); if (!b) return; f.pagato = b.dataset.v; $$('#fChi button', sh).forEach((x) => x.setAttribute('aria-checked', x === b)); });
       $('#fModo', sh).addEventListener('click', (e) => { const b = e.target.closest('[data-v]'); if (!b) return; f.modo = b.dataset.v; $$('#fModo button', sh).forEach((x) => x.setAttribute('aria-pressed', x === b)); $('#fPersBox', sh).hidden = f.modo !== 'pers'; prev(); });
       $('#fPers', sh).addEventListener('input', (e) => { f.pers = +e.target.value; $('#fPL', sh).textContent = f.pers + '%'; $('#fPM', sh).textContent = 100 - f.pers + '%'; prev(); });
+      let salvando = false;
+      $('#fRipeti', sh)?.addEventListener('click', (e) => {
+        e.currentTarget.disabled = true;
+        close();
+        setTimeout(() => apriSpesa(null, null, false, it), 240);
+      });
       $('#fOk', sh).addEventListener('click', () => {
+        if (salvando) return;
         const c = parseEuro(imp.value);
         const desc = $('#fDesc', sh).value.trim();
         if (asFissa) {
           if (!desc) { scuoti($('#fDesc', sh)); return; }
+          salvando = true; $('#fOk', sh).disabled = true;
           const nf = { id: fissa?.id || newId(), desc, cents: c, cat: f.cat, pagato: f.pagato, modo: f.modo, pers: f.pers };
           S.fisse = fissa ? S.fisse.map((x) => (x.id === fissa.id ? nf : x)) : [...S.fisse, nf];
           salvaS(); close(); render(); toast('Spesa fissa salvata');
@@ -528,8 +603,35 @@ export function startApp(store) {
           rec.md = { chi: me(), t: Date.now() };
           rec.storia = [...(it.storia || []), { chi: me(), t: Date.now(), camb }];
         }
-        store.put(rec); close();
-        toast(it ? 'Spesa aggiornata' : `Aggiunta: ${fmt(c)}`, store.demo ? null : { t: 'Avvisa su WhatsApp', fn: () => avvisa(rec) });
+        const salva = () => {
+          if (salvando) return;
+          salvando = true;
+          const ok = $('#fOk', sh); if (ok) ok.disabled = true;
+          store.put(rec); close();
+          toast(it ? 'Spesa aggiornata' : `Aggiunta: ${fmt(c)}`, store.demo ? null : { t: 'Avvisa su WhatsApp', fn: () => avvisa(rec) });
+        };
+        const doppie = trovaPossibiliDoppie(rec, items, { escludiId: it?.id || null });
+        if (!doppie.length) { salva(); return; }
+        const d0 = doppie[0].item;
+        foglio(`
+          <h2 class="sh-t">⚠️ Sembra già segnata</h2>
+          <p>Questa spesa somiglia molto a una già presente${d0.pagato !== rec.pagato ? `, segnata come pagata da ${nome(d0.pagato)}` : ''}:</p>
+          <div class="dup-box">
+            <b>${esc(d0.desc || cat(d0.cat).nome)} · ${fmt(d0.cents)}</b>
+            <span>${dataBreve(d0.data)} · ${cat(d0.cat).e} ${esc(cat(d0.cat).nome)} · pagata da ${nome(d0.pagato)} · ${modoLabel(d0)}</span>
+            ${d0.note ? `<span>Nota: ${esc(d0.note)}</span>` : ''}
+          </div>
+          <p class="muted small">Se è la stessa spesa, torna indietro. Se è davvero un'altra spesa uguale, puoi salvarla comunque.</p>
+          <div class="row-btns end mt">
+            <button class="btn ghost grow" data-close>Torna indietro</button>
+            <button class="btn primary grow" id="dupOk">Salva comunque</button>
+          </div>`, (sh2, close2) => {
+          $('#dupOk', sh2).addEventListener('click', (e) => {
+            e.currentTarget.disabled = true;
+            close2();
+            salva();
+          });
+        });
       });
       $('#fDel', sh)?.addEventListener('click', () => {
         if (asFissa) { chiedi(`Eliminare la spesa fissa "${esc(fissa.desc)}"?`, 'Elimina', () => { S.fisse = S.fisse.filter((x) => x.id !== fissa.id); salvaS(); close(); render(); }); return; }
@@ -551,9 +653,12 @@ export function startApp(store) {
       ${it ? vStoria(it) : ''}
     `, (sh, close) => {
       $('#rDa', sh).addEventListener('click', (e) => { const b = e.target.closest('[data-v]'); if (!b) return; f.da = b.dataset.v; $$('#rDa button', sh).forEach((x) => x.setAttribute('aria-checked', x === b)); });
-      $('#rOk', sh).addEventListener('click', () => {
+      let salvandoR = false;
+      $('#rOk', sh).addEventListener('click', (e) => {
+        if (salvandoR) return;
         const c = parseEuro($('#rImp', sh).value);
         if (!c) { scuoti($('#rImp', sh)); return; }
+        salvandoR = true; e.currentTarget.disabled = true;
         const rec = { id: it?.id || newId(), tipo: 'rimborso', da: f.da, a: altro(f.da), cents: c, data: $('#rData', sh).value || oggi(), note: $('#rNote', sh).value.trim(), cr: it?.cr || { chi: me(), t: Date.now() } };
         if (it) { const camb = differenze(it, rec); if (!camb.length) { close(); return; } rec.md = { chi: me(), t: Date.now() }; rec.storia = [...(it.storia || []), { chi: me(), t: Date.now(), camb }]; }
         store.put(rec); close(); toast(it ? 'Pareggio aggiornato' : 'Pareggio segnato 🤝');
@@ -611,7 +716,7 @@ export function startApp(store) {
     t.innerHTML = `<span>${esc(msg)}</span>${azione ? `<button>${esc(azione.t)}</button>` : ''}`;
     if (azione) $('button', t).onclick = () => { azione.fn(); t.classList.remove('on'); };
     t.classList.add('on');
-    clearTimeout(tt); tt = setTimeout(() => t.classList.remove('on'), azione ? 6000 : 2800);
+    clearTimeout(tt); tt = setTimeout(() => t.classList.remove('on'), azione ? 10000 : 2800);
   }
   function avvisa(rec) {
     const testo = `${S.nomi[me()]} ha aggiunto una spesa: ${rec.desc || cat(rec.cat).nome} ${fmt(rec.cents)} 🏡 ${store.appLink || ''}`;
@@ -631,25 +736,100 @@ export function startApp(store) {
     }
     scarica(`conti-di-casa-${oggi()}.csv`, '﻿' + r.map((x) => x.map((v) => `"${String(v).replace(/"/g, '""')}"`).join(';')).join('\r\n'), 'text/csv');
   }
+  function rigaAnteprima(it) {
+    if (!it || typeof it !== 'object') return 'Movimento non valido';
+    if (it.tipo === 'rimborso') return `Pareggio ${nome(it.da)} → ${nome(it.a)} · ${fmt(it.cents)} · ${it.data || ''}`;
+    return `${esc(it.desc || cat(it.cat).nome)} · ${fmt(it.cents)} · ${it.data || ''} · pagata da ${nome(it.pagato)}${it.cest ? ' · nel cestino' : ''}`;
+  }
+
+  function anteprimaRipristino({ settings: settingsFile, items: itemsFile, data, esatto = false, titolo = 'Ripristina backup' }) {
+    if (!Array.isArray(itemsFile)) { toast('Questo file non è un backup di Conti di Casa'); return; }
+    const piano = pianoImportazione({
+      settingsAttuali: S, itemsAttuali: tutti, settingsFile, itemsFile, esatto,
+    });
+    const c = piano.conteggi;
+    const esempiConflitti = piano.conflitti.slice(0, 5);
+    foglio(`
+      <div class="sh-head"><h2 class="sh-t">${titolo}</h2><button class="icon" data-close aria-label="Chiudi">✕</button></div>
+      <p class="muted small">${data ? `Copia del ${quando(+data || Date.parse(data))}. ` : ''}Finché non tocchi <b>Applica</b>, non cambia nulla. Prima di applicare creo una copia automatica di sicurezza dei dati attuali; se la copia non riesce, non applico niente.</p>
+      <div class="imp-grid">
+        <div><b>${c.nuovi}</b><span>Nuovi</span></div>
+        <div><b>${c.aggiornati}</b><span>Aggiornati</span></div>
+        <div><b>${c.invariati}</b><span>Invariati</span></div>
+        <div class="${c.conflitti ? 'imp-warn' : ''}"><b>${c.conflitti}</b><span>Conflitti</span></div>
+      </div>
+      ${esatto
+        ? `<p class="muted small">Ripristino esatto: <b>${c.daRimuovere}</b> movimenti successivi a questa copia verranno rimossi.</p>`
+        : `<p class="muted small"><b>${c.restano}</b> movimenti attuali non sono nel backup e resteranno come sono.</p>`}
+      ${piano.diffSettings.length ? `<div class="imp-box"><b>Impostazioni diverse</b><ul>${piano.diffSettings.map((x) => `<li>${esc(x)}</li>`).join('')}</ul>
+        <label class="check"><input type="checkbox" id="impSettings" checked> Applica anche queste impostazioni</label></div>`
+        : '<p class="muted small">Impostazioni uguali a quelle attuali.</p>'}
+      ${c.conflitti ? `<div class="imp-box warn-box"><b>Conflitti non sovrascritti in automatico</b>
+        <ul>${esempiConflitti.map((x) => `<li>${rigaAnteprima(x.item)}<br><small>${esc(x.motivo)}</small></li>`).join('')}</ul>
+        ${c.conflitti > 5 ? `<p class="muted small">…e altri ${c.conflitti - 5}.</p>` : ''}
+        <label class="check"><input type="checkbox" id="impConflitti"> Applica anche i conflitti validi, sovrascrivendo quelli attuali</label></div>` : ''}
+      <p class="muted small" id="impStato">${esc(testoStato())}</p>
+      <div class="row-btns end mt">
+        <button class="btn ghost grow" data-close>Annulla</button>
+        <button class="btn primary grow" id="impOk">Applica</button>
+      </div>`, (sh, close) => {
+      let applicando = false, fase = 'copia';
+      $('#impOk', sh).addEventListener('click', async (e) => {
+        if (applicando) return;
+        applicando = true;
+        e.currentTarget.disabled = true;
+        const stato = $('#impStato', sh);
+        try {
+          if (!store.createSnapshot || !store.applyImport) throw new Error('copia di sicurezza non disponibile');
+          stato.textContent = 'Creo la copia automatica di sicurezza…';
+          const snap = snapshotDaStato({
+            id: `snap-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`,
+            settings: S, items: tutti, chi: me(), t: Date.now(),
+            motivo: esatto ? 'Prima di ripristinare una copia automatica' : 'Prima di ripristinare un backup',
+          });
+          await store.createSnapshot(snap);
+          const applicazione = applicazionePiano(piano, {
+            applicaSettings: $('#impSettings', sh)?.checked !== false,
+            applicaConflitti: !!$('#impConflitti', sh)?.checked,
+          });
+          fase = 'applica';
+          stato.textContent = 'Applico le modifiche…';
+          await store.applyImport(applicazione);
+          if (applicazione.settings) S = { ...SETTINGS_BASE(), ...applicazione.settings };
+          close();
+          render();
+          toast(esatto ? 'Copia automatica ripristinata ✔' : 'Backup ripristinato ✔');
+        } catch (err) {
+          console.error(err);
+          applicando = false;
+          e.currentTarget.disabled = false;
+          stato.textContent = fase === 'copia'
+            ? 'Non ho applicato niente: la copia di sicurezza non è riuscita. Controlla la connessione e riprova.'
+            : 'La copia di sicurezza è stata creata, ma l\'applicazione si è interrotta. Controlla la connessione: puoi riprovare o ripristinare la copia appena creata.';
+          toast(fase === 'copia' ? 'Ripristino non riuscito: niente è stato applicato' : 'Applicazione interrotta: copia di sicurezza disponibile');
+        }
+      });
+    });
+  }
+
   async function ripristina(file) {
     try {
       const j = JSON.parse(await file.text());
       if (j.app !== 'conti-di-casa' || !Array.isArray(j.items)) throw 0;
-      chiedi(`Ripristinare il backup del ${new Date(j.data).toLocaleDateString('it-IT')}? Rimette ${j.items.length} movimenti e le impostazioni (quelli già presenti con lo stesso nome vengono sovrascritti).`, 'Ripristina', () => {
-        S = { ...SETTINGS_BASE(), ...j.settings }; salvaS();
-        j.items.forEach((i) => store.put(i));
-        toast('Backup ripristinato'); render();
-      }, false);
+      anteprimaRipristino({ settings: j.settings, items: j.items, data: j.data, esatto: false, titolo: 'Ripristina backup' });
     } catch { toast('Questo file non è un backup di Conti di Casa'); }
-    $('#fileRip').value = '';
   }
   function applicaTema() { const t = ls.get('cc-tema') || 'auto'; if (t === 'auto') delete document.documentElement.dataset.theme; else document.documentElement.dataset.theme = t; }
   applicaTema();
 
   // ---------- aggiornamenti dall'altro telefono ----------
-  store.onChange(({ settings, items: nuovi }) => {
+  store.onChange(({ settings, items: nuovi, snapshots: nuoviSnap, status: nuovoStato }) => {
     if (settings) S = settings;
     if (nuovi) { tutti = nuovi; items = tutti.filter((i) => !i.cest); }
+    if (nuoviSnap) snapshots = nuoviSnap;
+    if (nuovoStato) status = nuovoStato;
+    aggiornaStato();
+    if (nuovoStato && !settings && !nuovi && !nuoviSnap) return;
     // non ridisegnare sotto le dita mentre si scrive nelle impostazioni o nella ricerca
     const a = document.activeElement;
     if (a && view.contains(a) && (a.tagName === 'INPUT')) { if (ui.tab === 'spese') $('#elenco').innerHTML = elenco(); return; }
