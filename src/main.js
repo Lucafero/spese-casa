@@ -1,8 +1,9 @@
 // Avvio: legge il codice della casa dal link, si collega a Firebase (con copia sul telefono per l'offline) e avvia l'app.
 // Senza codice e fuori da GitHub Pages parte l'anteprima, con i dati solo su questo telefono.
 import { initializeApp } from 'firebase/app';
-import { initializeFirestore, persistentLocalCache, persistentMultipleTabManager, doc, collection, setDoc, deleteDoc, onSnapshot } from 'firebase/firestore';
+import { initializeFirestore, persistentLocalCache, persistentMultipleTabManager, doc, collection, setDoc, deleteDoc, onSnapshot, writeBatch } from 'firebase/firestore';
 import { startApp, SETTINGS_BASE, quote } from './app.js';
+import { pezziSnapshot, potaSnapshot } from './features.js';
 
 const firebaseConfig = {
   apiKey: 'AIzaSyA8O1yktVgans0148h63o7kmRlFwkexBeI',
@@ -86,12 +87,31 @@ function startDemo() {
   const K = 'cc-anteprima';
   let st; try { st = JSON.parse(ls.get(K)); } catch {}
   if (!st) { const x = demoData(); st = { S: x.S, items: x.items }; }
+  st.snapshots ||= [];
   const persist = () => ls.set(K, JSON.stringify(st));
   const store = makeStore({
-    demo: true, code: 'anteprima', settings: st.S, items: st.items,
+    demo: true, code: 'anteprima', settings: st.S, items: st.items, snapshots: st.snapshots,
+    status: { stato: 'demo', ultimoSync: null, errore: '' },
     saveSettings(S) { st.S = S; persist(); },
     put(it) { st.items = [...st.items.filter((x) => x.id !== it.id), it]; persist(); store.emit({ items: st.items }); },
     del(id) { st.items = st.items.filter((x) => x.id !== id); persist(); store.emit({ items: st.items }); },
+    async createSnapshot(snap) {
+      const { conserva } = potaSnapshot([snap, ...st.snapshots], 5);
+      st.snapshots = conserva;
+      persist();
+      store.snapshots = st.snapshots;
+      store.emit({ snapshots: st.snapshots });
+    },
+    async applyImport({ settings, items: daMettere, deleteIds }) {
+      if (settings) st.S = { ...SETTINGS_BASE(), ...settings };
+      const map = new Map(st.items.map((i) => [i.id, i]));
+      for (const id of deleteIds || []) map.delete(id);
+      for (const it of daMettere || []) map.set(it.id, it);
+      st.items = [...map.values()];
+      persist();
+      store.settings = st.S; store.items = st.items;
+      store.emit({ settings: st.S, items: st.items });
+    },
   });
   document.documentElement.dataset.sync = 'demo';
   chiediChi(st.S.nomi).then((io) => { store.me = io; if (boot) boot.remove(); startApp(store); });
@@ -103,65 +123,205 @@ function startFirebase() {
   const fs = initializeFirestore(app, { localCache: persistentLocalCache({ tabManager: persistentMultipleTabManager() }) });
   const ref = doc(fs, 'casa', code);
   const col = collection(ref, 'mov');
-  let S = null, items = null, store = null, started = false;
-  let pendS = false, pendI = false, cacheS = true, cacheI = true;
-  const sync = () => { document.documentElement.dataset.sync = pendS || pendI ? 'attesa' : cacheS || cacheI || !navigator.onLine ? 'offline' : 'ok'; };
-  addEventListener('online', sync); addEventListener('offline', sync);
+  const snapCol = collection(ref, 'snapshotImport');
+  let S = null, items = null, snapshots = [], store = null, started = false;
+  let pendS = false, pendI = false, pendSnap = false;
+  let cacheS = true, cacheI = true, cacheSnap = true;
+  let ultimoSync = null, erroreSync = '';
+  let status = { stato: 'offline', ultimoSync, errore: '' };
+
+  const sync = () => {
+    const pend = pendS || pendI || pendSnap;
+    const cache = cacheS || cacheI || cacheSnap;
+    if (!pend && !cache && navigator.onLine) ultimoSync = Date.now();
+    status = {
+      stato: erroreSync ? 'errore' : pend ? 'attesa' : cache || !navigator.onLine ? 'offline' : 'ok',
+      ultimoSync,
+      errore: erroreSync,
+    };
+    document.documentElement.dataset.sync = status.stato === 'ok' ? 'ok' : status.stato === 'attesa' ? 'attesa' : 'offline';
+    if (store) { store.status = status; store.emit({ status }); }
+  };
+  const erroreScrittura = (e) => {
+    console.error(e);
+    erroreSync = 'controlla la connessione';
+    sync();
+  };
+  addEventListener('online', sync);
+  addEventListener('offline', sync);
+
+  const batches = async (operazioni) => {
+    for (let i = 0; i < operazioni.length; i += 450) {
+      const batch = writeBatch(fs);
+      for (const op of operazioni.slice(i, i + 450)) op(batch);
+      await batch.commit();
+    }
+  };
 
   const tryStart = async () => {
     if (started || !S || !items) return;
     started = true;
     const io = await chiediChi(S.nomi || { L: 'Luca', M: 'Michela' });
     store = makeStore({
-      code, settings: S, items,
+      code, settings: S, items, snapshots, status,
       appLink: baseUrl,
       inviteLink: (chi) => `${baseUrl}#c=${code}&io=${chi}`,
-      saveSettings(nS) { setDoc(ref, JSON.parse(JSON.stringify(nS))).catch((e) => console.error(e)); },
-      put(it) { const { id, ...d } = it; setDoc(doc(col, id), JSON.parse(JSON.stringify(d))).catch((e) => console.error(e)); },
-      del(id) { deleteDoc(doc(col, id)).catch((e) => console.error(e)); },
+      saveSettings(nS) { setDoc(ref, JSON.parse(JSON.stringify(nS))).catch(erroreScrittura); },
+      put(it) { const { id, ...d } = it; setDoc(doc(col, id), JSON.parse(JSON.stringify(d))).catch(erroreScrittura); },
+      del(id) { deleteDoc(doc(col, id)).catch(erroreScrittura); },
+      async createSnapshot(snap) {
+        const pezzi = pezziSnapshot(snap);
+        const ops = pezzi.map((testo, i) => (batch) => batch.set(doc(snapCol, `${snap.id}__p${i}`), {
+          kind: 'chunk', snapshotId: snap.id, index: i, itemsJson: testo,
+        }));
+        await batches(ops);
+        // Il metadato completo arriva per ultimo: uno snapshot interrotto
+        // non viene elencato né ripristinato.
+        await setDoc(doc(snapCol, snap.id), {
+          kind: 'meta', complete: true, createdAt: snap.createdAt, createdBy: snap.createdBy,
+          reason: snap.reason, itemCount: snap.itemCount, chunks: pezzi.length,
+          settingsJson: JSON.stringify(snap.settings),
+        });
+        const tuttiSnap = [snap, ...snapshots.filter((x) => x.id !== snap.id)];
+        const { elimina } = potaSnapshot(tuttiSnap, 5);
+        if (elimina.length) {
+          try {
+            const opsElimina = [];
+            for (const vecchio of elimina) {
+              opsElimina.push((batch) => batch.delete(doc(snapCol, vecchio.id)));
+              for (let i = 0; i < (vecchio.chunks || 0); i++) {
+                opsElimina.push((batch) => batch.delete(doc(snapCol, `${vecchio.id}__p${i}`)));
+              }
+            }
+            await batches(opsElimina);
+          } catch (e) {
+            // La copia nuova è riuscita: la potatura si riproverà al prossimo snapshot.
+            console.error(e);
+          }
+        }
+      },
+      async applyImport({ settings, items: daMettere, deleteIds }) {
+        const ops = [];
+        if (settings) ops.push((batch) => batch.set(ref, JSON.parse(JSON.stringify({ ...SETTINGS_BASE(), ...settings }))));
+        for (const id of deleteIds || []) ops.push((batch) => batch.delete(doc(col, id)));
+        for (const it of daMettere || []) {
+          const { id, ...d } = it;
+          ops.push((batch) => batch.set(doc(col, id), JSON.parse(JSON.stringify(d))));
+        }
+        await batches(ops);
+      },
     });
     store.me = io;
+    sync();
     if (boot) boot.remove();
     startApp(store);
   };
 
   onSnapshot(ref, { includeMetadataChanges: true }, (s) => {
-    pendS = s.metadata.hasPendingWrites; cacheS = s.metadata.fromCache; sync();
+    pendS = s.metadata.hasPendingWrites; cacheS = s.metadata.fromCache;
+    if (!s.metadata.fromCache) erroreSync = '';
+    sync();
     if (!s.exists()) {
       if (s.metadata.fromCache) { say(navigator.onLine ? 'Collegamento alla casa…' : 'La prima volta serve il segnale: riprova appena sei connesso.'); return; }
       // Primo accesso in assoluto: crea la casa con le impostazioni di base.
-      setDoc(ref, SETTINGS_BASE()).catch((e) => { console.error(e); say('Non riesco a creare la casa: controlla la connessione.'); });
+      setDoc(ref, SETTINGS_BASE()).catch((e) => { erroreScrittura(e); say('Non riesco a creare la casa: controlla la connessione.'); });
       return;
     }
     S = { ...SETTINGS_BASE(), ...s.data() };
     if (store) { store.settings = S; store.emit({ settings: S }); }
     tryStart();
-  }, (e) => { console.error(e); if (!started) say('Non riesco a leggere i dati: controlla la connessione.'); });
+  }, (e) => { erroreScrittura(e); if (!started) say('Non riesco a leggere i dati: controlla la connessione.'); });
 
   onSnapshot(col, { includeMetadataChanges: true }, (q) => {
-    pendI = q.metadata.hasPendingWrites; cacheI = q.metadata.fromCache; sync();
+    pendI = q.metadata.hasPendingWrites; cacheI = q.metadata.fromCache;
+    if (!q.metadata.fromCache) erroreSync = '';
+    sync();
     items = q.docs.map((d) => ({ id: d.id, ...d.data() }));
     if (store) { store.items = items; store.emit({ items }); }
     tryStart();
-  }, (e) => console.error(e));
+  }, erroreScrittura);
+
+  onSnapshot(snapCol, { includeMetadataChanges: true }, (q) => {
+    pendSnap = q.metadata.hasPendingWrites; cacheSnap = q.metadata.fromCache;
+    if (!q.metadata.fromCache) erroreSync = '';
+    sync();
+    const docs = q.docs.map((d) => ({ id: d.id, ...d.data() }));
+    const pezzi = new Map();
+    for (const d of docs) {
+      if (d.kind !== 'chunk') continue;
+      if (!pezzi.has(d.snapshotId)) pezzi.set(d.snapshotId, []);
+      pezzi.get(d.snapshotId)[d.index] = d.itemsJson;
+    }
+    snapshots = docs
+      .filter((d) => d.kind === 'meta' && d.complete)
+      .map((d) => {
+        try {
+          const parti = pezzi.get(d.id) || [];
+          if (parti.length !== d.chunks || parti.some((x) => typeof x !== 'string')) return null;
+          return {
+            id: d.id, createdAt: d.createdAt, createdBy: d.createdBy, reason: d.reason,
+            itemCount: d.itemCount, chunks: d.chunks,
+            settings: JSON.parse(d.settingsJson || '{}'),
+            items: JSON.parse(parti.join('')),
+          };
+        } catch { return null; }
+      })
+      .filter(Boolean)
+      .sort((a, b) => b.createdAt - a.createdAt);
+    if (store) { store.snapshots = snapshots; store.emit({ snapshots }); }
+  }, erroreScrittura);
 }
 
 if (code && code.length >= 16) startFirebase();
 else if (/github\.io$/.test(location.hostname)) say('Per entrare apri il link che ti è stato mandato su WhatsApp.');
 else startDemo();
 
-if ('serviceWorker' in navigator && /github\.io$/.test(location.hostname)) navigator.serviceWorker.register('sw.js').catch(() => {});
+let swRegistration = null;
+if ('serviceWorker' in navigator && /github\.io$/.test(location.hostname)) {
+  navigator.serviceWorker.register('sw.js').then((reg) => { swRegistration = reg; }).catch(() => {});
+}
 
-// Aggiornamento automatico: quando l'app torna in primo piano controlla se online c'è una versione nuova
-// e, se non si sta scrivendo niente, si ricarica da sola.
+// Avviso aggiornamento: controlla all'apertura, al ritorno in primo piano e
+// ogni 30 minuti. Non ricarica da solo mentre Luca o Michela stanno scrivendo.
 const mia = document.querySelector('meta[name=app-version]')?.content;
+let updateBtn = null;
+let aggiornando = false;
+function mostraAggiornamento() {
+  if (updateBtn) { updateBtn.hidden = false; return; }
+  updateBtn = document.createElement('button');
+  updateBtn.type = 'button';
+  updateBtn.className = 'update-btn';
+  updateBtn.textContent = '🔄 Nuova versione disponibile · tocca per aggiornare';
+  updateBtn.addEventListener('click', async () => {
+    if (aggiornando) return;
+    aggiornando = true;
+    updateBtn.disabled = true;
+    updateBtn.textContent = 'Aggiornamento in corso…';
+    try {
+      const reg = swRegistration || await navigator.serviceWorker?.getRegistration();
+      if (reg?.waiting) {
+        const ricarica = () => location.reload();
+        navigator.serviceWorker.addEventListener('controllerchange', ricarica, { once: true });
+        reg.waiting.postMessage({ type: 'SKIP_WAITING' });
+        setTimeout(ricarica, 2500);
+        return;
+      }
+    } catch {}
+    location.reload();
+  });
+  document.body.appendChild(updateBtn);
+}
 async function controllaAggiornamento() {
   if (!navigator.onLine || !mia || mia.startsWith('__')) return;
   try {
+    swRegistration?.update().catch(() => {});
     const r = await fetch(`index.html?c=${Date.now()}`, { cache: 'no-store' });
     const m = (await r.text()).match(/name="app-version" content="([^"]+)"/);
-    if (m && m[1] !== mia && !document.querySelector('.sheet-wrap')) location.reload();
+    if (m && m[1] !== mia) mostraAggiornamento();
   } catch {}
 }
 document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') controllaAggiornamento(); });
-setInterval(() => { if (document.visibilityState === 'visible') controllaAggiornamento(); }, 15 * 60 * 1000);
+addEventListener('focus', controllaAggiornamento);
+addEventListener('pageshow', controllaAggiornamento);
+setInterval(() => { if (document.visibilityState === 'visible') controllaAggiornamento(); }, 30 * 60 * 1000);
+controllaAggiornamento();
